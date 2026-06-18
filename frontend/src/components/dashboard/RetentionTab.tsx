@@ -110,6 +110,62 @@ export function RetentionTab({ campaigns }: Props) {
     staleTime: 30_000,
   });
 
+  // FALLBACK QUERY: when the user's date window has no push URLs (because
+  // the upstream table gam_url_revenue stopped getting fresh rows on
+  // 2026-05-25), pull the most-recent-available URLs regardless of filter
+  // so the panel shows something useful instead of an empty box. We grab
+  // the last 30 days of data we DO have, so the user sees the most
+  // recently active URLs even if they're a few weeks old.
+  const pushFallbackQuery = useQuery<{
+    rows: Array<{ placement: string; raw_utm: string | null; utm_source: string | null; rev: number; impr: number }>;
+    latestDate: string | null;
+  }>({
+    queryKey: ["gam-url-fallback", filters.siteId],
+    queryFn: async () => {
+      // Find latest available date first.
+      let latestQ = supabase
+        .from("gam_url_revenue")
+        .select("date")
+        .order("date", { ascending: false })
+        .limit(1);
+      if (filters.siteId !== "all") latestQ = latestQ.eq("site_id", filters.siteId);
+      const { data: latestRow } = await latestQ;
+      const latestDate = (latestRow?.[0] as any)?.date as string | null;
+      if (!latestDate) return { rows: [], latestDate: null };
+
+      // Pull the 30 days leading up to latestDate.
+      const from = new Date(latestDate);
+      from.setDate(from.getDate() - 30);
+      const fromStr = from.toISOString().slice(0, 10);
+
+      let q = supabase
+        .from("gam_url_revenue")
+        .select("url, utm_source, revenue_usd, impressions, site_id")
+        .gte("date", fromStr)
+        .lte("date", latestDate);
+      if (filters.siteId !== "all") q = q.eq("site_id", filters.siteId);
+      const { data } = await q.limit(20000);
+
+      const filtered = ((data ?? []) as any[]).filter((r) => {
+        const utm = String(r.utm_source ?? "").toLowerCase();
+        return isPushSource(utm);
+      });
+      const map = new Map<string, { placement: string; raw_utm: string | null; utm_source: string | null; rev: number; impr: number }>();
+      for (const r of filtered) {
+        const key = `${r.url}||${r.utm_source ?? ""}`;
+        const cur = map.get(key) ?? { placement: r.url, raw_utm: r.url, utm_source: r.utm_source, rev: 0, impr: 0 };
+        cur.rev += Number(r.revenue_usd) || 0;
+        cur.impr += Number(r.impressions) || 0;
+        map.set(key, cur);
+      }
+      return {
+        rows: [...map.values()].sort((a, b) => b.rev - a.rev),
+        latestDate,
+      };
+    },
+    staleTime: 5 * 60_000,
+  });
+
   // UTMs de retenção — fonte autoritativa de receita por UTM (push, izooto, etc) vem de gam_campaign_source_revenue
   const pushUtmsQuery = useQuery<Array<{ utm: string; rev: number; impr: number }>>({
     queryKey: ["push-utms", range.from, range.to, filters.siteId],
@@ -321,7 +377,15 @@ export function RetentionTab({ campaigns }: Props) {
       </section>
 
       {(() => {
-        const pushRows = pushPlacementsQuery.data ?? [];
+        // Primary query (date-filtered) first. If it returns nothing AND
+        // the fallback (latest-30-days-available) has rows, show the
+        // fallback so the panel never looks empty when we have data —
+        // the StaleBanner inside tells the user the data is from a past
+        // window.
+        const primary = pushPlacementsQuery.data ?? [];
+        const fallback = pushFallbackQuery.data;
+        const usingFallback = primary.length === 0 && (fallback?.rows.length ?? 0) > 0;
+        const pushRows = usingFallback ? (fallback!.rows) : primary;
         const utms = pushUtmsQuery.data ?? [];
         // eCPM/receita usam somente UTMs de push: URL do GAM pode trazer o artigo inteiro sem separar a origem.
         const utmRev = utms.reduce((a, u) => a + u.rev, 0);
@@ -405,10 +469,15 @@ export function RetentionTab({ campaigns }: Props) {
                 </CardTitle>
               </CardHeader>
               <CardContent>
+                {usingFallback && (
+                  <StalePushBanner latestDate={fallback?.latestDate ?? null} />
+                )}
                 {pushRows.length === 0 ? (
-                  <p className="text-sm text-muted-foreground py-6 text-center">
-                    Nenhuma URL de push detectada. Buscamos placements que contenham push, welcome, retenção, izooto ou pushly.
-                  </p>
+                  <EmptyPushURLs
+                    latestDate={pushFallbackQuery.data?.latestDate ?? null}
+                    rangeFrom={range.from}
+                    rangeTo={range.to}
+                  />
                 ) : (
                   <div className="overflow-x-auto">
                     <Table>
@@ -467,4 +536,58 @@ function chunkDates(from: string, to: string, chunkDays: number) {
     chunks.push({ from: cFrom, to: cEnd.toISOString().slice(0, 10) });
   }
   return chunks;
+}
+
+// Empty-state for the URLs panel — only shown when even the fallback
+// (latest-30-days-available) returned nothing. If the fallback DID find
+// rows, those render in the table instead and we show StalePushBanner
+// above them.
+function EmptyPushURLs({
+  latestDate, rangeFrom, rangeTo,
+}: { latestDate: string | null; rangeFrom: string; rangeTo: string }) {
+  if (!latestDate) {
+    return (
+      <p className="text-sm text-muted-foreground py-6 text-center">
+        Nenhuma URL de push detectada. Buscamos placements que contenham push, welcome, retenção, izooto ou pushly.
+      </p>
+    );
+  }
+  // We have a latestDate but neither the filter nor the fallback turned
+  // up any push URLs — every row in the 30-day window failed the
+  // isPushSource filter. Shouldn't happen in practice; the panel just
+  // shows the generic message.
+  return (
+    <p className="text-sm text-muted-foreground py-6 text-center">
+      Nenhuma URL de push detectada no período. Buscamos placements que contenham push, welcome, retenção, izooto ou pushly.
+    </p>
+  );
+}
+
+// Shown above the URLs table when we're displaying fallback data
+// (the user's date filter had 0 push URLs but we found some older ones
+// in gam_url_revenue). Explains the staleness so the user understands
+// what they're looking at. The upstream cause is Lovable's automation
+// stopping on 2026-05-25 — once their writes resume, this banner
+// disappears automatically because the primary query starts succeeding.
+function StalePushBanner({ latestDate }: { latestDate: string | null }) {
+  if (!latestDate) return null;
+  const today = new Date();
+  const latest = new Date(`${latestDate}T00:00:00Z`);
+  const ageDays = Math.max(0, Math.round((today.getTime() - latest.getTime()) / 86400_000));
+  const fmtDate = (iso: string) => {
+    const [y, m, d] = iso.split("-");
+    return `${d}/${m}/${y}`;
+  };
+  return (
+    <div className="rounded-md border border-warning/40 bg-warning/10 text-foreground p-3 mb-4 space-y-1">
+      <div className="text-xs font-medium">
+        ⚠ Exibindo URLs mais recentes disponíveis · última atualização em {fmtDate(latestDate)} ({ageDays} dia{ageDays !== 1 ? "s" : ""} atrás)
+      </div>
+      <div className="text-[11px] text-muted-foreground">
+        A tabela <code>gam_url_revenue</code> do upstream parou de receber linhas novas.
+        Estamos mostrando os últimos 30 dias disponíveis pra você não ficar sem visibilidade.
+        Ajuste o filtro de data pra ver dados de períodos específicos.
+      </div>
+    </div>
+  );
 }

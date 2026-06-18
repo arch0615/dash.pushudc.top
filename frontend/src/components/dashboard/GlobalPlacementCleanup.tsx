@@ -63,10 +63,6 @@ interface GamSyncResp {
   gam_debug?: { rows_returned?: number; error?: string | null };
 }
 
-const fmtPlacementRevenue = (usd: number) => {
-  if (!Number.isFinite(usd) || usd <= 0) return "$0.00";
-  return usd < 0.01 ? `$${usd.toFixed(4)}` : `$${usd.toFixed(2)}`;
-};
 
 export function GlobalPlacementCleanup({ fxUsdBrl }: { fxUsdBrl: number }) {
   const { filters, range, selectSite } = useDashboardFilters();
@@ -535,7 +531,7 @@ export function GlobalPlacementCleanup({ fxUsdBrl }: { fxUsdBrl: number }) {
                                       </TableCell>
                                       <TableCell className="text-right tabular-nums text-xs">{fmtNumber(i.clicks)}</TableCell>
                                       <TableCell className="text-right tabular-nums text-xs">{fmtBRL(c?.cost_brl ?? 0)}</TableCell>
-                                      <TableCell className="text-right tabular-nums text-xs">{fmtPlacementRevenue(c?.revenue_usd ?? 0)}</TableCell>
+                                      <TableCell className="text-right tabular-nums text-xs">{fmtBRL(i.revenue_brl ?? 0)}</TableCell>
                                       <TableCell className="text-right tabular-nums text-xs text-danger font-semibold">{fmtPercent(i.roi_pct)}</TableCell>
                                       {showDebug && (
                                         <TableCell>

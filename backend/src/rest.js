@@ -95,13 +95,23 @@ function singleOr406(rows, res) {
   });
 }
 
-// Hard ceiling on rows returned per GET — same default Supabase's PostgREST
-// uses (db-max-rows = 1000). Display-parity mode requires this; without it
-// our Dashboard cards summed all matched rows while Lovable's UI silently
-// stopped at 1000, causing visible discrepancies (e.g. R$ 96k vs R$ 80k for
-// the 15-day window). Frontend components may still pass a smaller .limit()
-// — we honour the lower of the two.
-const SUPABASE_DEFAULT_MAX_ROWS = 1000;
+// Hard ceiling on rows returned per GET. We *used* to cap at 1000 (Supabase's
+// PostgREST `db-max-rows` default) so our Dashboard summed the same row set
+// Lovable's UI summed — but Julio reported on 2026-06-11 that the values
+// were "errado nas duas dash". Investigation showed the daily_metrics fetch
+// for Diario Vagas was 1,399 rows in the 60-day fetch window; with the cap
+// at 1000, the React engine silently dropped ~30% of rows and reported
+// engine.totals.revenue ≈ $5k where ~$9k was correct. So we raise the cap.
+//
+// Trade-off accepted: Dashboard cards on dash.pushudc.top will no longer
+// byte-match ad-genius-tracker.lovable.app. Both used to be wrong-and-equal;
+// we're now right-and-different. Julio's explicit ask was to make the values
+// correct, even at the cost of parity (msg "esta errado nas duas dash").
+//
+// 50_000 is generous: largest single-table query we've seen is ads_placements
+// at ~25k rows for a 30-day window. If a future fetch genuinely exceeds this,
+// the right answer is server-side aggregation, not raising the cap further.
+const SUPABASE_DEFAULT_MAX_ROWS = 50_000;
 
 router.get('/:table', requireAuth, async (req, res, next) => {
   try {

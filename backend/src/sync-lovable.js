@@ -78,9 +78,15 @@ const SYNC_TABLES = [
     conflictKey: ['user_id', 'campaign_id', 'country_code', 'date'] },
   { name: 'gam_placement_revenue', ts: 'created_at', scope: 'user', paginate: 'keyset',
     conflictKey: ['user_id', 'campaign_id', 'placement', 'date'] },
-  { name: 'gam_campaign_source_revenue', ts: 'created_at', scope: 'user',
+  { name: 'gam_campaign_source_revenue', ts: 'created_at', scope: 'user', paginate: 'keyset',
     conflictKey: ['user_id', 'site_id', 'campaign_id', 'date', 'utm_source'] },
-  { name: 'gam_url_revenue', ts: 'created_at', scope: 'user',
+  // gam_url_revenue: one row per (site, url, utm_source, date) — for sites
+  // with heavy traffic this easily exceeds 80K rows, blowing past Lovable's
+  // 30s statement_timeout on offset-based pagination. Same fix we applied
+  // to ads_placements + gam_placement_revenue. Julio reported on 2026-06-12
+  // that the Retenção/Push tab showed 0 URLs because the data was stale
+  // back to 2026-05-25 — sync had been silently erroring out for weeks.
+  { name: 'gam_url_revenue', ts: 'created_at', scope: 'user', paginate: 'keyset',
     conflictKey: ['user_id', 'site_id', 'url', 'date'] },
   // Migração tab
   { name: 'campaign_migrations', ts: 'created_at', scope: 'user' },
@@ -420,12 +426,21 @@ async function syncTables(source, tableNames) {
 // for sub-2-min latency. We include the Google Ads / GAM-fed tables here
 // (in display-parity mode) so the Dashboard KPIs always match Lovable.
 const HOT_TABLES = [
-  // Primary KPI tables — must stay in lockstep with Lovable for the
-  // Dashboard cards (GASTO, RECEITA, LUCRO, ROI, VIEWABILITY, ECPM) to match.
-  'daily_metrics', 'site_metrics_daily',
-  'ads_placements', 'creative_metrics', 'campaign_country_metrics',
-  'gam_placement_revenue', 'gam_campaign_source_revenue', 'gam_url_revenue',
-  // User-action tables (same as before)
+  // INDEPENDENT MODE (2026-06-12): primary metric tables are now produced
+  // by our own crons (runDaily + runIntraday in cron.js), so they're
+  // REMOVED from this list. Reason: Lovable's pipeline went stale on
+  // 2026-05-25 — Julio saw empty Retenção/Push panels for 18 days because
+  // we mirrored their stale gam_url_revenue. By generating these tables
+  // ourselves from GAM + Google Ads APIs, we control freshness.
+  //
+  // Tables NO LONGER pulled from Lovable (we write them ourselves):
+  //   daily_metrics, site_metrics_daily, ads_placements, creative_metrics,
+  //   campaign_country_metrics, gam_placement_revenue,
+  //   gam_campaign_source_revenue, gam_url_revenue
+  //
+  // Tables STILL pulled from Lovable (user-action state — users still
+  // perform actions in Lovable's UI for now; once we ship matching UI
+  // these can be dropped too):
   'campaign_migrations', 'migration_pending_ads', 'html5_bundle_library',
   'campaign_funnel', 'campaign_funnel_logs',
   'placement_actions', 'placement_cleanup_logs',

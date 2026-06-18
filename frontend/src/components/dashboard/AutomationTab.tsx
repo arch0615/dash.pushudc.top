@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useState } from "react";
-import { Loader2, Play, Save, RefreshCw, Bot, Check, ChevronsUpDown, ArrowUp, ArrowDown, ArrowUpDown } from "lucide-react";
+import { Loader2, Play, Save, RefreshCw, Bot, Check, ChevronsUpDown, ArrowUp, ArrowDown, ArrowUpDown, Bell } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
@@ -17,6 +17,7 @@ import { cn } from "@/lib/utils";
 import { SitesAutomationPanel } from "./SitesAutomationPanel";
 import { SitesPlacementCleanupPanel } from "./SitesPlacementCleanupPanel";
 import { AutomationRollbackPanel } from "./AutomationRollbackPanel";
+import { PauseApprovalModal } from "./PauseApprovalModal";
 import { NET_FACTOR } from "@/engine/rules";
 
 type Cfg = Record<string, any>;
@@ -56,6 +57,8 @@ export function AutomationTab() {
   const [saving, setSaving] = useState(false);
   const [running, setRunning] = useState(false);
   const [showNew, setShowNew] = useState(true);
+  const [approvalModalOpen, setApprovalModalOpen] = useState(false);
+  const [approvalCount, setApprovalCount] = useState(0);
 
   const load = async () => {
     setLoading(true);
@@ -301,15 +304,37 @@ export function AutomationTab() {
         </div>
         <div className="flex items-center gap-2">
           <Button variant="outline" size="sm" onClick={load} className="gap-2"><RefreshCw className="h-4 w-4" />Atualizar</Button>
+          <Button
+            variant={approvalCount > 0 ? "default" : "outline"}
+            size="sm"
+            onClick={() => setApprovalModalOpen(true)}
+            className={`gap-2 relative ${approvalCount > 0 ? "bg-warning hover:bg-warning/90 text-warning-foreground" : ""}`}
+          >
+            <Bell className="h-4 w-4" />
+            Aprovar pausas
+            {approvalCount > 0 && (
+              <span className="absolute -top-1.5 -right-1.5 h-4 w-4 rounded-full bg-destructive text-destructive-foreground text-[10px] font-bold flex items-center justify-center">
+                {approvalCount}
+              </span>
+            )}
+          </Button>
           <Button size="sm" onClick={() => run(true)} disabled={running || siteFilter === "all" || selectedLinkedAccounts.length === 0} className="gap-2">
             {running ? <Loader2 className="h-4 w-4 animate-spin" /> : <Play className="h-4 w-4" />} Rodar agora
           </Button>
         </div>
       </div>
 
-      {/* Pausas em revisão / rollback. Mostrado antes dos filtros porque é o
-          local onde o operador costuma agir quando entra com a desconfiança
-          "a automação pausou alguma campanha boa?". */}
+      {/* Pre-pause approval queue — campaigns the engine wants to pause but
+          hasn't acted on yet. Operator approves or skips each one. */}
+      <PauseApprovalModal
+        open={approvalModalOpen}
+        onOpenChange={setApprovalModalOpen}
+        siteId={siteFilter}
+        onCountChange={setApprovalCount}
+      />
+
+      {/* Post-pause rollback panel — campaigns already paused, waiting 48h
+          for auto-revert or manual action. */}
       <AutomationRollbackPanel siteId={siteFilter} />
 
       {/* Filtros */}

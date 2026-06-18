@@ -134,11 +134,20 @@ async function runDaily() {
     // separately because it's heavier (one row per ad per day) and only
     // needs daily refresh, not intraday.
     try {
-      console.log(`${tag} 4/4 sync-creatives last 7 days`);
+      console.log(`${tag} 4/5 sync-creatives last 7 days`);
       const d = await callEdge('google-ads-sync-creatives', user, { lookback_days: 7 });
       console.log(`${tag}   → ${d.status} rows=${d.json?.rows} campaigns=${d.json?.campaigns}`);
     } catch (e) {
       console.error(`${tag} sync-creatives failed`, e.message);
+    }
+
+    // Sync per-country metrics — feeds the Países tab.
+    try {
+      console.log(`${tag} 5/5 sync-countries last 3 days`);
+      const e = await callEdge('google-ads-sync-countries', user, window3);
+      console.log(`${tag}   → ${e.status} rows=${e.json?.rows_inserted}`);
+    } catch (err) {
+      console.error(`${tag} sync-countries failed`, err.message);
     }
   }
   console.log(`[cron] daily sync finished at ${new Date().toISOString()}`);
@@ -162,23 +171,32 @@ async function needsCatchup() {
 }
 
 function startCron() {
-  // DISPLAY-PARITY MODE: we no longer run our own Google Ads / GAM crons.
-  // The Dashboard KPIs are required to match ad-genius-tracker.lovable.app
-  // byte-for-byte, so daily_metrics + gam_* now flow from Lovable's
-  // Supabase via the sync-lovable HOT pull below. If you ever want to
-  // restore independent freshness, uncomment the two cron.schedule calls
-  // below and remove daily_metrics + gam_* from sync-lovable.js HOT_TABLES.
+  // INDEPENDENT MODE (re-enabled 2026-06-12 per user directive: "this dash
+  // must operate independently based on established logic rather than
+  // relying on Lovable"). Lovable's upstream tables (especially
+  // gam_url_revenue) went stale on 2026-05-25 — their automation stopped
+  // writing new rows, so users on our dashboard saw empty Retenção/Push
+  // panels for 18 days. We can't fix Lovable from here. The fix is to
+  // pull GAM + Google Ads data ourselves on a schedule.
   //
-  // cron.schedule('30 7 * * *', () => {
-  //   runDaily().catch((e) => console.error('[cron] daily uncaught', e));
-  // }, { timezone: 'UTC' });
-  // cron.schedule('*/20 * * * *', async () => {
-  //   if (intradayRunning) return;
-  //   intradayRunning = true;
-  //   try { await runIntraday(); }
-  //   catch (e) { console.error('[cron] intraday uncaught', e); }
-  //   finally { intradayRunning = false; }
-  // });
+  // - Daily at 04:30 BRT: full 3-day backfill + creatives + snapshots
+  // - Every 20 min: today-only refresh for sub-half-hour latency
+  //
+  // The lovable HOT/COLD pulls below ALSO run, but only for user-action
+  // tables (campaign_funnel, automation_logs, etc.) — primary metrics
+  // tables (daily_metrics, gam_*, creative_metrics) are removed from
+  // HOT_TABLES so our fresh data isn't overwritten by Lovable's stale
+  // copies. See HOT_TABLES in sync-lovable.js.
+  cron.schedule('30 7 * * *', () => {
+    runDaily().catch((e) => console.error('[cron] daily uncaught', e));
+  }, { timezone: 'UTC' });
+  cron.schedule('*/20 * * * *', async () => {
+    if (intradayRunning) return;
+    intradayRunning = true;
+    try { await runIntraday(); }
+    catch (e) { console.error('[cron] intraday uncaught', e); }
+    finally { intradayRunning = false; }
+  });
 
   // Pull rows from Lovable's Supabase — the SINGLE source of truth in
   // display-parity mode. Two cadences:

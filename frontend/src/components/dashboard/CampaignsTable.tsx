@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { useQuery } from "@tanstack/react-query";
 import { Pause, Play, TrendingUp, ChevronDown, ChevronUp, ChevronsUpDown, Loader2, ShieldX, ExternalLink, Copy, ChevronLeft, ChevronRight, ChevronsLeft, ChevronsRight } from "lucide-react";
 import {
@@ -7,7 +7,7 @@ import {
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import {
-  Table, TableBody, TableCell, TableHead, TableHeader, TableRow,
+  TableBody, TableCell, TableHead, TableHeader, TableRow,
 } from "@/components/ui/table";
 import {
   DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuTrigger,
@@ -19,6 +19,12 @@ import { toast } from "@/hooks/use-toast";
 import { supabase } from "@/integrations/supabase/client";
 import type { CampaignAggregate } from "@/types/domain";
 import { RestartCampaignButton, RestartStatusBadge, useRestartFlows } from "./RestartCampaignButton";
+import { CampaignHistoryButton } from "./CampaignHistoryButton";
+import {
+  CampaignsColumnsPicker,
+  loadStoredColumns,
+  type CampaignColumnKey,
+} from "./CampaignsColumnsPicker";
 import { AttachHtml5Button } from "./AttachHtml5Button";
 
 type SortKey =
@@ -111,6 +117,10 @@ export function CampaignsTable({ campaigns, downAccountIds, onPause, onBoost, on
   const finalUrlsQuery = useCampaignFinalUrls(campaigns.map((c) => c.campaign_id));
   // Padrão: ROI DESC. null = sem ordenação (ordem original)
   const [sort, setSort] = useState<{ key: SortKey; dir: SortDir } | null>({ key: "roi", dir: "desc" });
+  // Visibilidade de colunas. Lê do localStorage no primeiro render, persiste
+  // dentro do ColumnsPicker. Nome e Ações são sempre visíveis (fixos).
+  const [visibleCols, setVisibleCols] = useState<Set<CampaignColumnKey>>(() => loadStoredColumns());
+  const show = (key: CampaignColumnKey) => visibleCols.has(key);
 
   const handleSort = (key: SortKey) => {
     setSort((cur) => {
@@ -199,34 +209,146 @@ export function CampaignsTable({ campaigns, downAccountIds, onPause, onBoost, on
     await onRefresh?.();
   };
 
+  // Total column count for the empty-state colSpan: 2 fixed (Nome + Ações)
+  // plus every toggleable column currently visible.
+  const colSpan = 2 + visibleCols.size;
+
+  const tableScrollRef = useRef<HTMLDivElement>(null);
+  const topScrollRef = useRef<HTMLDivElement>(null);
+  const phantomRef = useRef<HTMLDivElement>(null);
+
+  // Two independent jobs:
+  //
+  // (a) Width sync via rAF: every frame, copy the bottom wrapper's
+  //     scrollWidth onto the phantom div inside the top wrapper. That
+  //     keeps both wrappers' scroll ranges identical, so pixel-level
+  //     scrollLeft sync lands at the same proportional position on both
+  //     sides. Direct DOM mutation (phantom.style.width = ...) — no
+  //     React state, so no re-render churn.
+  //
+  // (b) Scroll sync via NATIVE scroll events: when one side scrolls,
+  //     copy its scrollLeft to the other. A `syncing` latch prevents
+  //     the echoed scroll event from bouncing back and creating a
+  //     feedback loop.
+  useEffect(() => {
+    let raf = 0;
+    let lastWidth = -1;
+    const tick = () => {
+      const wrapper = tableScrollRef.current;
+      const phantom = phantomRef.current;
+      if (wrapper && phantom) {
+        const inner = wrapper.querySelector("table");
+        const w = Math.max(
+          wrapper.scrollWidth || 0,
+          inner ? (inner as HTMLElement).offsetWidth || 0 : 0,
+        );
+        if (w > 0 && w !== lastWidth) {
+          phantom.style.width = w + "px";
+          lastWidth = w;
+        }
+      }
+      raf = requestAnimationFrame(tick);
+    };
+    raf = requestAnimationFrame(tick);
+    return () => cancelAnimationFrame(raf);
+  }, []);
+
+  useEffect(() => {
+    const top = topScrollRef.current;
+    const bottom = tableScrollRef.current;
+    if (!top || !bottom) return;
+    let syncing = false;
+    const onTopScroll = () => {
+      if (syncing) return;
+      syncing = true;
+      bottom.scrollLeft = top.scrollLeft;
+      requestAnimationFrame(() => { syncing = false; });
+    };
+    const onBottomScroll = () => {
+      if (syncing) return;
+      syncing = true;
+      top.scrollLeft = bottom.scrollLeft;
+      requestAnimationFrame(() => { syncing = false; });
+    };
+    top.addEventListener("scroll", onTopScroll, { passive: true });
+    bottom.addEventListener("scroll", onBottomScroll, { passive: true });
+    return () => {
+      top.removeEventListener("scroll", onTopScroll);
+      bottom.removeEventListener("scroll", onBottomScroll);
+    };
+  }, []);
+
+  // Mouse wheel over the top strip → forward to the bottom. Vertical
+  // wheel becomes horizontal scroll. Bottom's scroll event then drives
+  // the sync handler above, moving the top thumb on the next paint.
+  useEffect(() => {
+    const top = topScrollRef.current;
+    const bottom = tableScrollRef.current;
+    if (!top || !bottom) return;
+    const onWheel = (e: WheelEvent) => {
+      const dx = e.deltaX || e.deltaY;
+      if (dx === 0) return;
+      e.preventDefault();
+      bottom.scrollLeft += dx;
+    };
+    top.addEventListener("wheel", onWheel, { passive: false });
+    return () => { top.removeEventListener("wheel", onWheel); };
+  }, []);
+
+  // The header row, factored out so the visible table and the hidden
+  // top-mirror share the SAME JSX. If columns change, both render the
+  // same set — so widths stay in sync without any measurement.
+  const renderHeaderRow = () => (
+    <TableRow className="bg-muted/50 hover:bg-muted/50">
+      {show("campaign_id") && <TableHead className="w-[120px]">Campaign ID</TableHead>}
+      <TableHead>Nome</TableHead>
+      {show("final_url")   && <TableHead className="w-[320px]">Final URL</TableHead>}
+      {show("spend")       && <SortHead k="spend" label="Gasto" />}
+      {show("revenue")     && <SortHead k="revenue" label="Receita" />}
+      {show("profit")      && <SortHead k="profit" label="Lucro" />}
+      {show("roi")         && <SortHead k="roi" label="ROI" />}
+      {show("roas")        && <SortHead k="roas" label="ROAS" />}
+      {show("ecpm")        && <SortHead k="ecpm" label="eCPM" />}
+      {show("impressions") && <SortHead k="impressions" label="Impr." />}
+      {show("clicks")      && <SortHead k="clicks" label="Cliques" />}
+      {show("ctr")         && <SortHead k="ctr" label="CTR" />}
+      {show("conversions") && <SortHead k="conversions" label="Conv." />}
+      {show("convRate")    && <SortHead k="convRate" label="Tx. Conv." />}
+      {show("cpa")         && <SortHead k="cpa" label="CPA" />}
+      <TableHead className="w-[360px] text-right pr-6">Ações</TableHead>
+    </TableRow>
+  );
+
   return (
     <div className="rounded-xl border border-border bg-card shadow-elegant overflow-hidden">
-      <div className="scroll-x-always">
-        <Table>
+      <div className="flex items-center justify-end gap-2 px-4 py-2 border-b border-border bg-muted/30">
+        <CampaignsColumnsPicker visible={visibleCols} onChange={setVisibleCols} />
+      </div>
+      {/* Top scrollbar: real native browser scrollbar at the bottom edge
+          of a thin 14px strip. The phantom div's width is set every
+          frame by the rAF loop above (via phantomRef → direct DOM, no
+          React state). Initial inline width of 3000px guarantees the
+          scrollbar is visible on first paint, before the rAF kicks in. */}
+      <div
+        ref={topScrollRef}
+        className="scroll-x-always"
+        style={{ height: 14, overflowY: "hidden" }}
+        aria-hidden="true"
+      >
+        <div ref={phantomRef} style={{ width: 3000, height: 1 }} />
+      </div>
+      <div
+        ref={tableScrollRef}
+        className="scroll-x-always"
+      >
+        <table className="w-full caption-bottom text-sm" style={{ minWidth: "max-content" }}>
           <TableHeader>
-            <TableRow className="bg-muted/50 hover:bg-muted/50">
-              <TableHead className="w-[120px]">Campaign ID</TableHead>
-              <TableHead>Nome</TableHead>
-              <TableHead className="w-[320px]">Final URL</TableHead>
-              <SortHead k="spend" label="Gasto" />
-              <SortHead k="revenue" label="Receita" />
-              <SortHead k="profit" label="Lucro" />
-              <SortHead k="roi" label="ROI" />
-              <SortHead k="roas" label="ROAS" />
-              <SortHead k="ecpm" label="eCPM" />
-              <SortHead k="impressions" label="Impr." />
-              <SortHead k="clicks" label="Cliques" />
-              <SortHead k="ctr" label="CTR" />
-              <SortHead k="conversions" label="Conv." />
-              <SortHead k="convRate" label="Tx. Conv." />
-              <SortHead k="cpa" label="CPA" />
-              <TableHead className="w-[320px] text-right pr-6">Ações</TableHead>
-            </TableRow>
+            {renderHeaderRow()}
           </TableHeader>
           <TableBody>
             {sortedCampaigns.length === 0 && (
               <TableRow>
-                <TableCell colSpan={16} className="text-center text-muted-foreground py-10">
+                <TableCell colSpan={colSpan} className="text-center text-muted-foreground py-10">
                   Nenhuma campanha com dados. Conecte uma conta Google Ads na aba "Integrações".
                 </TableCell>
               </TableRow>
@@ -239,9 +361,11 @@ export function CampaignsTable({ campaigns, downAccountIds, onPause, onBoost, on
               const loading = busy === rowKey;
               return (
                 <TableRow key={c.campaign_id} className={cn("group", accountDown && "bg-danger-soft/20")}>
-                  <TableCell className="font-mono text-xs text-muted-foreground">
-                    {c.campaign_id}
-                  </TableCell>
+                  {show("campaign_id") && (
+                    <TableCell className="font-mono text-xs text-muted-foreground">
+                      {c.campaign_id}
+                    </TableCell>
+                  )}
                   <TableCell className="font-medium">
                     <div className="flex items-center gap-2">
                       <span className={cn(
@@ -249,7 +373,7 @@ export function CampaignsTable({ campaigns, downAccountIds, onPause, onBoost, on
                         accountDown ? "bg-danger" :
                         c.status === "enabled" ? "bg-success" : isPaused ? "bg-warning" : "bg-muted-foreground"
                       )} />
-                      <span className={cn("truncate max-w-[420px]", accountDown && "text-danger")} title={c.name}>{c.name}</span>
+                      <span className={cn("truncate max-w-[600px]", accountDown && "text-danger")} title={c.name}>{c.name}</span>
                       {accountDown && (
                         <Badge variant="destructive" className="text-[10px] gap-1">
                           <ShieldX className="h-3 w-3" /> Conta suspensa
@@ -258,89 +382,112 @@ export function CampaignsTable({ campaigns, downAccountIds, onPause, onBoost, on
                       <RestartStatusBadge flow={restartFlows.data?.get(c.campaign_id)} />
                     </div>
                   </TableCell>
-                  <TableCell className="text-xs">
-                    {(() => {
-                      const url = finalUrlsQuery.data?.get(c.campaign_id);
-                      if (!url) return <span className="text-muted-foreground">—</span>;
-                      return (
-                        <div className="flex items-center gap-1.5 min-w-0">
-                          <a
-                            href={url}
-                            target="_blank"
-                            rel="noopener noreferrer"
-                            className="text-primary hover:underline truncate inline-flex items-center gap-1 max-w-[280px]"
-                            title={url}
-                          >
-                            <ExternalLink className="h-3 w-3 shrink-0" />
-                            <span className="truncate">{shortenUrl(url)}</span>
-                          </a>
-                          <button
-                            type="button"
-                            onClick={() => {
-                              navigator.clipboard.writeText(url);
-                              toast({ title: "URL copiada" });
-                            }}
-                            className="text-muted-foreground hover:text-foreground shrink-0"
-                            title="Copiar URL"
-                          >
-                            <Copy className="h-3 w-3" />
-                          </button>
-                        </div>
-                      );
-                    })()}
-                  </TableCell>
-                  <TableCell className="text-right tabular-nums">{fmtCurrency(c.spend)}</TableCell>
-                  <TableCell className="text-right tabular-nums">
-                    {/* Receita: USD primary (GAM's native currency), BRL secondary
-                        as a converted reference. Lucro/Gasto stay in BRL since
-                        ROI/ROAS are computed in BRL space. */}
-                    <div>{fmtUSD(c.revenue)}</div>
-                    <div className="text-[10px] text-muted-foreground">
-                      ≈ {fmtCurrency(c.revenue_brl ?? (c.revenue * 5.05))}
-                    </div>
-                  </TableCell>
-                  <TableCell
-                    className={cn(
-                      "text-right font-semibold tabular-nums",
-                      positive ? "text-success" : "text-danger",
-                    )}
-                  >
-                    {fmtCurrency(c.profit)}
-                  </TableCell>
-                  <TableCell className="text-right">
-                    <span
+                  {show("final_url") && (
+                    <TableCell className="text-xs">
+                      {(() => {
+                        const url = finalUrlsQuery.data?.get(c.campaign_id);
+                        if (!url) return <span className="text-muted-foreground">—</span>;
+                        return (
+                          <div className="flex items-center gap-1.5 min-w-0">
+                            <a
+                              href={url}
+                              target="_blank"
+                              rel="noopener noreferrer"
+                              className="text-primary hover:underline truncate inline-flex items-center gap-1 max-w-[280px]"
+                              title={url}
+                            >
+                              <ExternalLink className="h-3 w-3 shrink-0" />
+                              <span className="truncate">{shortenUrl(url)}</span>
+                            </a>
+                            <button
+                              type="button"
+                              onClick={() => {
+                                navigator.clipboard.writeText(url);
+                                toast({ title: "URL copiada" });
+                              }}
+                              className="text-muted-foreground hover:text-foreground shrink-0"
+                              title="Copiar URL"
+                            >
+                              <Copy className="h-3 w-3" />
+                            </button>
+                          </div>
+                        );
+                      })()}
+                    </TableCell>
+                  )}
+                  {show("spend") && (
+                    <TableCell className="text-right tabular-nums">{fmtCurrency(c.spend)}</TableCell>
+                  )}
+                  {show("revenue") && (
+                    <TableCell className="text-right tabular-nums">
+                      <div>{fmtUSD(c.revenue)}</div>
+                      <div className="text-[10px] text-muted-foreground">
+                        ≈ {fmtCurrency(c.revenue_brl ?? (c.revenue * 5.05))}
+                      </div>
+                    </TableCell>
+                  )}
+                  {show("profit") && (
+                    <TableCell
                       className={cn(
-                        "inline-flex items-center rounded-md px-2 py-0.5 text-xs font-semibold tabular-nums",
-                        positive ? "bg-success-soft text-success" : "bg-danger-soft text-danger",
+                        "text-right font-semibold tabular-nums",
+                        positive ? "text-success" : "text-danger",
                       )}
                     >
-                      {fmtPercent(c.roi)}
-                    </span>
-                  </TableCell>
-                  <TableCell className="text-right tabular-nums text-muted-foreground">
-                    {(Number(c.roas) || 0).toFixed(2)}x
-                  </TableCell>
-                  <TableCell className="text-right tabular-nums text-muted-foreground">
-                    {fmtUSD(Number(c.ecpm) || 0)}
-                  </TableCell>
-                  <TableCell className="text-right tabular-nums text-muted-foreground">
-                    {fmtNumber(c.impressions)}
-                  </TableCell>
-                  <TableCell className="text-right tabular-nums text-muted-foreground">
-                    {fmtNumber(c.clicks)}
-                  </TableCell>
-                  <TableCell className="text-right tabular-nums text-muted-foreground">
-                    {c.impressions > 0 ? `${((c.clicks / c.impressions) * 100).toFixed(2)}%` : "—"}
-                  </TableCell>
-                  <TableCell className="text-right tabular-nums text-muted-foreground">
-                    {fmtNumber(Math.round(c.conversions))}
-                  </TableCell>
-                  <TableCell className="text-right tabular-nums text-muted-foreground">
-                    {c.clicks > 0 ? `${((c.conversions / c.clicks) * 100).toFixed(2)}%` : "—"}
-                  </TableCell>
-                  <TableCell className="text-right tabular-nums text-muted-foreground">
-                    {c.conversions > 0 ? fmtCurrency(c.spend / c.conversions) : "—"}
-                  </TableCell>
+                      {fmtCurrency(c.profit)}
+                    </TableCell>
+                  )}
+                  {show("roi") && (
+                    <TableCell className="text-right">
+                      <span
+                        className={cn(
+                          "inline-flex items-center rounded-md px-2 py-0.5 text-xs font-semibold tabular-nums",
+                          positive ? "bg-success-soft text-success" : "bg-danger-soft text-danger",
+                        )}
+                      >
+                        {fmtPercent(c.roi)}
+                      </span>
+                    </TableCell>
+                  )}
+                  {show("roas") && (
+                    <TableCell className="text-right tabular-nums text-muted-foreground">
+                      {(Number(c.roas) || 0).toFixed(2)}x
+                    </TableCell>
+                  )}
+                  {show("ecpm") && (
+                    <TableCell className="text-right tabular-nums text-muted-foreground">
+                      {fmtUSD(Number(c.ecpm) || 0)}
+                    </TableCell>
+                  )}
+                  {show("impressions") && (
+                    <TableCell className="text-right tabular-nums text-muted-foreground">
+                      {fmtNumber(c.impressions)}
+                    </TableCell>
+                  )}
+                  {show("clicks") && (
+                    <TableCell className="text-right tabular-nums text-muted-foreground">
+                      {fmtNumber(c.clicks)}
+                    </TableCell>
+                  )}
+                  {show("ctr") && (
+                    <TableCell className="text-right tabular-nums text-muted-foreground">
+                      {c.impressions > 0 ? `${((c.clicks / c.impressions) * 100).toFixed(2)}%` : "—"}
+                    </TableCell>
+                  )}
+                  {show("conversions") && (
+                    <TableCell className="text-right tabular-nums text-muted-foreground">
+                      {fmtNumber(Math.round(c.conversions))}
+                    </TableCell>
+                  )}
+                  {show("convRate") && (
+                    <TableCell className="text-right tabular-nums text-muted-foreground">
+                      {c.clicks > 0 ? `${((c.conversions / c.clicks) * 100).toFixed(2)}%` : "—"}
+                    </TableCell>
+                  )}
+                  {show("cpa") && (
+                    <TableCell className="text-right tabular-nums text-muted-foreground">
+                      {c.conversions > 0 ? fmtCurrency(c.spend / c.conversions) : "—"}
+                    </TableCell>
+                  )}
                   <TableCell className="text-right pr-6">
                     <div className="flex justify-end gap-1.5 flex-nowrap">
                       {loading ? (
@@ -422,6 +569,11 @@ export function CampaignsTable({ campaigns, downAccountIds, onPause, onBoost, on
                             </DropdownMenuContent>
                           </DropdownMenu>
 
+                          <CampaignHistoryButton
+                            campaignId={c.campaign_id}
+                            campaignName={c.name}
+                          />
+
                           <RestartCampaignButton
                             campaignId={c.campaign_id}
                             campaignName={c.name}
@@ -441,7 +593,7 @@ export function CampaignsTable({ campaigns, downAccountIds, onPause, onBoost, on
               );
             })}
           </TableBody>
-        </Table>
+        </table>
       </div>
 
       {/* Pagination footer */}

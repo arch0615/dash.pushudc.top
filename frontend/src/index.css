@@ -125,6 +125,11 @@
   border-radius: 6px;
   border: 2px solid hsl(var(--muted) / 0.5);
   background-clip: padding-box;
+  /* Guarantee a grabbable thumb even when the table is much wider than
+     the viewport (e.g. all 14 columns enabled). Without this, the thumb
+     can collapse to ~30px on very wide content and Julio couldn't click
+     it. min-width applies to both the bottom and the top synced bar. */
+  min-width: 60px;
 }
 .scroll-x-always::-webkit-scrollbar-thumb:hover {
   background: hsl(var(--muted-foreground) / 0.7);
@@ -133,3 +138,4 @@
 .scroll-x-always::-webkit-scrollbar-corner {
   background: transparent;
 }
+

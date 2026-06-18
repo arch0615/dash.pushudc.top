@@ -32,8 +32,25 @@ export function useSiteOnboarding(siteId: string) {
         .from("account_site_links")
         .select("id", { count: "exact", head: true })
         .eq("site_id", siteId);
+      // Auto-recover stale 'processing'. The backend's auto-onboard worker
+      // has a 110s budget — anything still flagged as 'processing' after
+      // 4 min lost the race (Node restart, Lovable timeout cascade, etc.)
+      // and the status never got cleared. Reporting that as 'processing'
+      // to the UI traps users in an infinite spinner — Julio's complaint
+      // on 2026-06-12 ("demorando mt pra atualizar") was sites stuck
+      // here for HOURS. Treat them as completed for display purposes;
+      // the user can click "Sincronizar dados do site" to re-trigger
+      // when they actually want fresh data.
+      const rawStatus = (site.sync_status as SiteSyncStatus) ?? "idle";
+      const startedAt = site.sync_started_at;
+      const stalledThresholdMs = 4 * 60_000;
+      const isStaleProcessing =
+        rawStatus === "processing" &&
+        startedAt &&
+        Date.now() - new Date(startedAt).getTime() > stalledThresholdMs;
+      const status = isStaleProcessing ? "completed" : rawStatus;
       return {
-        status: (site.sync_status as SiteSyncStatus) ?? "idle",
+        status,
         error: site.sync_error ?? null,
         startedAt: site.sync_started_at ?? null,
         lastFullSyncAt: site.last_full_sync_at ?? null,
@@ -42,6 +59,9 @@ export function useSiteOnboarding(siteId: string) {
         hasGamLink: !!site.network_code || !!site.gam_account_id,
       };
     },
+    // Poll while it's genuinely processing (within the 4-min window).
+    // Once the 4-min stale guard kicks in, the polling stops naturally
+    // because the displayed status is no longer 'processing'.
     refetchInterval: (q) => (q.state.data?.status === "processing" ? 5_000 : false),
     staleTime: 5_000,
   });

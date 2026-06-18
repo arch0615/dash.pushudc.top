@@ -39,10 +39,15 @@ const loadPersistedSite = (): string => {
 };
 
 export function FilterProvider({ children }: { children: ReactNode }) {
-  const [filters, setFiltersRaw] = useState<DashboardFilters>(() => ({
-    ...EMPTY_FILTERS,
-    siteId: loadPersistedSite(),
-  }));
+  const [filters, setFiltersRaw] = useState<DashboardFilters>(() => {
+    const defaultRange = computeDefaultRange();
+    return {
+      ...EMPTY_FILTERS,
+      fromDate: defaultRange.from,
+      toDate: defaultRange.to,
+      siteId: loadPersistedSite(),
+    };
+  });
   const [version, setVersion] = useState(0);
 
   const setFilters = (f: DashboardFilters) => {

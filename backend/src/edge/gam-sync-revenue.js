@@ -265,7 +265,8 @@ async function persistRows({ userId, gamAccountId, rows, debug }) {
   const sitesRes = await pool.query(
     `SELECT id,
             lower(replace(split_part(regexp_replace(domain, '^https?://|/.*$', '', 'g'), '.', 1), '-', '')) AS slug,
-            name
+            name,
+            COALESCE(NULLIF(upper(gam_currency), ''), 'USD') AS gam_currency
        FROM public.sites
       WHERE user_id = $1`,
     [userId],
@@ -280,6 +281,12 @@ async function persistRows({ userId, gamAccountId, rows, debug }) {
     }
     return null;
   };
+  // Currency lookup keyed by site_id. GAM Reporting returns revenue in the
+  // network's local currency (BRL for Brazilian networks, USD for international),
+  // and our previous code hard-coded 'USD' which 5x-inflated eCPM for
+  // Universo Dos Cartoes + every other BRL site. Julio caught this on
+  // 2026-06-12 ("ECPM isn't pulling correctly").
+  const currencyBySiteId = new Map(sitesRes.rows.map((s) => [s.id, s.gam_currency]));
 
   if (rows.length > 0 && debug.length < 50) {
     debug.push(`row[0] shape: ${JSON.stringify(rows[0]).slice(0, 300)}`);
@@ -378,18 +385,19 @@ async function persistRows({ userId, gamAccountId, rows, debug }) {
   }
   for (const acc of siteMetricsByDay.values()) {
     const ecpm = acc.impressions > 0 ? (acc.revenue / acc.impressions) * 1000 : 0;
+    const currency = currencyBySiteId.get(acc.siteId) || 'USD';
     await pool.query(
       `INSERT INTO public.site_metrics_daily
          (user_id, site_id, date, impressions, revenue_native, currency, ecpm_native,
           measurable_impressions, viewable_impressions)
-       VALUES ($1, $2, $3, $4, $5, 'USD', $6, 0, 0)
+       VALUES ($1, $2, $3, $4, $5, $7, $6, 0, 0)
        ON CONFLICT (user_id, site_id, date) DO UPDATE
          SET impressions = EXCLUDED.impressions,
              revenue_native = EXCLUDED.revenue_native,
              currency = EXCLUDED.currency,
              ecpm_native = EXCLUDED.ecpm_native,
              updated_at = now()`,
-      [userId, acc.siteId, acc.date, acc.impressions, acc.revenue, ecpm],
+      [userId, acc.siteId, acc.date, acc.impressions, acc.revenue, ecpm, currency],
     );
     siteMetricsInserted++;
   }
@@ -692,7 +700,7 @@ function readMetrics(metricVals) {
   return { impressions, revenue };
 }
 
-async function persistCampaignAttribution({ userId, rows, debug }) {
+async function persistCampaignAttribution({ userId, gamAccountId, rows, debug }) {
   // KEY_VALUES_NAME returns ONE row per key/value tag, not one per impression.
   // A single served impression tagged utm_source=google + utm_campaign=X +
   // utm_placement=X_foo comes back as THREE rows with the same revenue. To
@@ -757,6 +765,19 @@ async function persistCampaignAttribution({ userId, rows, debug }) {
     }
   }
 
+  // Resolve site_id for this GAM account (needed to correctly detect GAM
+  // network currency in updateDailyMetricsFromAttribution). Without this,
+  // new rows land with site_id = NULL and currency falls back to 'USD',
+  // causing ~5× revenue inflation for BRL-currency networks.
+  let attributionSiteId = null;
+  if (gamAccountId) {
+    const siteRes = await pool.query(
+      `SELECT id FROM public.sites WHERE gam_account_id = $1 LIMIT 1`,
+      [gamAccountId],
+    );
+    attributionSiteId = siteRes.rows[0]?.id || null;
+  }
+
   // Persist primary attribution (utm_campaign).
   let sourceWritten = 0;
   for (const r of sourceByKey.values()) {
@@ -771,9 +792,9 @@ async function persistCampaignAttribution({ userId, rows, debug }) {
       );
       await pool.query(
         `INSERT INTO public.gam_campaign_source_revenue
-           (user_id, campaign_id, date, utm_source, revenue_usd, impressions)
-         VALUES ($1, $2, $3, $4, $5, $6)`,
-        [userId, r.campaignId, r.date, r.source, r.revenue, r.impressions],
+           (user_id, site_id, campaign_id, date, utm_source, revenue_usd, impressions)
+         VALUES ($1, $2, $3, $4, $5, $6, $7)`,
+        [userId, attributionSiteId, r.campaignId, r.date, r.source, r.revenue, r.impressions],
       );
       sourceWritten++;
     } catch (e) {
@@ -801,7 +822,7 @@ async function persistCampaignAttribution({ userId, rows, debug }) {
   let placementWritten = 0;
   for (const r of placementByKey.values()) {
     try {
-      const siteId = resolveSiteId(r.placement);
+      const siteId = resolveSiteId(r.placement) ?? attributionSiteId;
       await pool.query(
         `INSERT INTO public.gam_placement_revenue
            (user_id, site_id, campaign_id, placement, date, revenue_usd, impressions)
@@ -845,36 +866,49 @@ async function updateDailyMetricsFromAttribution({ userId, dates, debug }) {
   // Write revenue/profit/roi/roas/ecpm back to daily_metrics. spend is
   // owned by google-ads-sync-campaigns and we never touch it here.
   const usdBrl = await getUsdBrl();
+
   let updated = 0;
   let viaSource = 0;
   let viaPlacementFallback = 0;
   let stillEmpty = 0;
   for (const date of dates) {
-    // Primary: utm_campaign-tagged.
+    // Primary: utm_campaign-tagged. Join sites to get the GAM network currency
+    // per campaign — Brazilian networks report revenue in BRL (not USD) even
+    // though the column is named revenue_usd.
     const srcRes = await pool.query(
-      `SELECT campaign_id, SUM(revenue_usd) AS rev_usd, SUM(impressions) AS impr
-         FROM public.gam_campaign_source_revenue
-        WHERE user_id = $1 AND date = $2
-        GROUP BY campaign_id`,
+      `SELECT g.campaign_id,
+              SUM(g.revenue_usd) AS rev_usd,
+              SUM(g.impressions) AS impr,
+              COALESCE(MAX(s.gam_currency), 'USD') AS gam_currency
+         FROM public.gam_campaign_source_revenue g
+         LEFT JOIN public.sites s ON s.id = g.site_id
+        WHERE g.user_id = $1 AND g.date = $2
+        GROUP BY g.campaign_id`,
       [userId, date],
     );
     const revByCid = new Map(
-      srcRes.rows.map((r) => [String(r.campaign_id), { rev: Number(r.rev_usd) || 0, source: 'source' }]),
+      srcRes.rows.map((r) => [
+        String(r.campaign_id),
+        { rev: Number(r.rev_usd) || 0, source: 'source', currency: r.gam_currency || 'USD' },
+      ]),
     );
 
     // Fallback: utm_placement-tagged rows with real campaign_id (not the
     // '__aggregate__' site-level sentinel).
     const placementRes = await pool.query(
-      `SELECT campaign_id, SUM(revenue_usd) AS rev_usd
-         FROM public.gam_placement_revenue
-        WHERE user_id = $1 AND date = $2 AND campaign_id <> '__aggregate__'
-        GROUP BY campaign_id`,
+      `SELECT g.campaign_id,
+              SUM(g.revenue_usd) AS rev_usd,
+              COALESCE(MAX(s.gam_currency), 'USD') AS gam_currency
+         FROM public.gam_placement_revenue g
+         LEFT JOIN public.sites s ON s.id = g.site_id
+        WHERE g.user_id = $1 AND g.date = $2 AND g.campaign_id <> '__aggregate__'
+        GROUP BY g.campaign_id`,
       [userId, date],
     );
     for (const r of placementRes.rows) {
       const cid = String(r.campaign_id);
       if (revByCid.has(cid)) continue; // already covered by primary
-      revByCid.set(cid, { rev: Number(r.rev_usd) || 0, source: 'placement' });
+      revByCid.set(cid, { rev: Number(r.rev_usd) || 0, source: 'placement', currency: r.gam_currency || 'USD' });
     }
 
     const metricsRes = await pool.query(
@@ -886,9 +920,20 @@ async function updateDailyMetricsFromAttribution({ userId, dates, debug }) {
       const att = revByCid.get(String(m.campaign_id));
       if (!att) { stillEmpty++; continue; }
       if (att.source === 'source') viaSource++; else viaPlacementFallback++;
-      const revenueUsd = att.rev;
+
+      // revenueNative is in the GAM network's local currency.
+      // BRL networks store BRL in the revenue_usd column (historical naming
+      // mismatch); we must NOT multiply by usdBrl for those.
+      const revenueNative = att.rev;
       const spendBrl = Number(m.spend) || 0;
-      const revenueBrl = revenueUsd * usdBrl;
+      let revenueBrl, revenueUsd;
+      if (att.currency === 'BRL') {
+        revenueBrl = revenueNative;
+        revenueUsd = usdBrl > 0 ? revenueBrl / usdBrl : 0;
+      } else {
+        revenueUsd = revenueNative;
+        revenueBrl = revenueNative * usdBrl;
+      }
       const impressions = Number(m.impressions) || 0;
       const profit = revenueBrl - spendBrl;
       const roi = spendBrl > 0 ? (profit / spendBrl) * 100 : 0;
@@ -1019,7 +1064,7 @@ async function handler(req, res, next) {
           }
         }
         const attribWritten = await persistCampaignAttribution({
-          userId, rows: attribRows, debug,
+          userId, gamAccountId: acc.id, rows: attribRows, debug,
         });
         totalAttributionRows += attribWritten;
 

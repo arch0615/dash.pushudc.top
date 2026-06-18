@@ -2,7 +2,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   BarChart3, DollarSign, Plus, RefreshCw, TrendingDown,
   TrendingUp, Wallet, Settings, Plug, LayoutDashboard, MapPin, Repeat, Globe, Bot, Sparkles, CalendarDays, Rocket,
-  LogOut, History,
+  LogOut, History, ShieldCheck,
 } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Badge } from "@/components/ui/badge";
@@ -11,6 +11,7 @@ import { toast } from "@/hooks/use-toast";
 import { useAuth } from "@/contexts/AuthContext";
 import { useDashboardData } from "@/hooks/useDashboardData";
 import { HistoryTab } from "@/components/dashboard/HistoryTab";
+import { SuperAdminTab } from "@/components/dashboard/SuperAdminTab";
 import { evaluate } from "@/engine/rules";
 import { fmtCurrency, fmtUSD, fmtPercent } from "@/lib/format";
 import { DashboardErrorBoundary } from "@/components/dashboard/DashboardErrorBoundary";
@@ -59,6 +60,25 @@ const IndexInner = () => {
   const [showDebug, setShowDebug] = useState(false);
   const allSites = useAllSitesOnboarding(!!user);
   const [syncingCampaigns, setSyncingCampaigns] = useState(false);
+
+  // Admin gating for the Super Adm tab. Employees never see the trigger,
+  // and the backend re-checks server-side on every /team/* call so this is
+  // strictly UX, not a security boundary. /team/me returns { is_admin } —
+  // we treat a failed/loading call as "not admin" so the tab stays hidden
+  // until we're sure (avoids a flash).
+  const meQ = useQuery({
+    queryKey: ["team-me"],
+    enabled: !!user,
+    queryFn: async () => {
+      const sess = (await supabase.auth.getSession()).data.session;
+      const url = `${import.meta.env.VITE_SUPABASE_URL}/functions/v1/team/me`;
+      const r = await fetch(url, { headers: { Authorization: `Bearer ${sess?.access_token ?? ""}` } });
+      if (!r.ok) throw new Error(`HTTP ${r.status}`);
+      return (await r.json()) as { is_admin: boolean };
+    },
+    staleTime: 5 * 60_000,
+  });
+  const isAdmin = meQ.data?.is_admin === true;
 
   const syncCampaignsNow = async () => {
     setSyncingCampaigns(true);
@@ -493,8 +513,22 @@ const IndexInner = () => {
   // Receita "atribuída" antiga = só Google UTM + push/outras (sem impressões sem tag)
   const attributedRevenueUsd = (engine?.totals.revenue ?? 0) + extraNetUsd;
   const attributedRevenueDisplay = isBrlSite ? attributedRevenueUsd * usdBrl : attributedRevenueUsd;
-  const attributionPct = realGamRevenueDisplay > 0
-    ? (attributedRevenueDisplay / realGamRevenueDisplay) * 100
+  // Just the Google-UTM portion (separated out so the breakdown line shows
+  // Google / push / outras / sem-UTM as 4 distinct components that sum to
+  // realGamRevenueDisplay — the previous "(99%)" label was incoherent: it
+  // labelled the combined attributed total but the displayed components
+  // didn't add up to the card. Julio flagged this on both dashboards.
+  const googleAttributedDisplay = isBrlSite
+    ? (engine?.totals.revenue ?? 0) * usdBrl
+    : (engine?.totals.revenue ?? 0);
+  // "sem UTM" = whatever the Ad Manager booked that no campaign UTM claimed.
+  // Floor at 0 — small rounding can flip it slightly negative.
+  const untaggedRevenueDisplay = Math.max(
+    0,
+    realGamRevenueDisplay - googleAttributedDisplay - extraPushDisplay - extraOtherDisplay,
+  );
+  const untaggedPct = realGamRevenueDisplay > 0
+    ? (untaggedRevenueDisplay / realGamRevenueDisplay) * 100
     : 0;
 
   return (
@@ -627,6 +661,11 @@ const IndexInner = () => {
                 <TabsTrigger value="history" className="justify-start gap-2 w-full">
                   <History className="h-4 w-4" /> Histórico
                 </TabsTrigger>
+                {isAdmin && (
+                  <TabsTrigger value="super-admin" className="justify-start gap-2 w-full">
+                    <ShieldCheck className="h-4 w-4" /> Super Adm
+                  </TabsTrigger>
+                )}
               </TabsList>
             </aside>
 
@@ -724,15 +763,17 @@ const IndexInner = () => {
                 icon={DollarSign}
                 variant="primary"
                 hint={
-                  // Match Lovable's hint format: the attribution % stays
-                  // inline ("(X%)") next to the attributed value. The
-                  // separate colored badge above the number was removed so
-                  // the visual layout matches Lovable's plainer card.
+                  // Components labelled separately so they sum to the card
+                  // value displayed above. Replaces the previous
+                  // "Atribuído ao Google Ads: $X (Y%)" line, which mixed
+                  // Google-only revenue with a percentage that referenced a
+                  // different denominator — the math never reconciled and
+                  // Julio reported the discrepancy on both dashboards.
                   realGamRevenueDisplay === 0 && attributedRevenueDisplay === 0
                     ? `${isBrlSite ? "BRL" : "USD"} nativo · Sem dados ainda do GAM (pode levar algumas horas)`
                     : realGamRevenueDisplay > 0
-                      ? `Atribuído ao Google Ads: ${fmtRevenue(attributedRevenueDisplay)} (${attributionPct.toFixed(0)}%) · push ${fmtRevenue(extraPushDisplay)} · outras ${fmtRevenue(extraOtherDisplay)}`
-                      : `Google + Push + Outras · push ${fmtRevenue(extraPushDisplay)} · outras ${fmtRevenue(extraOtherDisplay)}`
+                      ? `Google ${fmtRevenue(googleAttributedDisplay)} · push ${fmtRevenue(extraPushDisplay)} · outras ${fmtRevenue(extraOtherDisplay)} · sem UTM ${fmtRevenue(untaggedRevenueDisplay)} (${untaggedPct.toFixed(0)}%)`
+                      : `Google ${fmtRevenue(googleAttributedDisplay)} · push ${fmtRevenue(extraPushDisplay)} · outras ${fmtRevenue(extraOtherDisplay)}`
                 }
               />
               <MetricCard
@@ -960,6 +1001,13 @@ const IndexInner = () => {
               <HistoryTab />
             </DashboardErrorBoundary>
           </TabsContent>
+          {isAdmin && (
+            <TabsContent value="super-admin" className="mt-0">
+              <DashboardErrorBoundary tabName="Super Adm">
+                <SuperAdminTab />
+              </DashboardErrorBoundary>
+            </TabsContent>
+          )}
             </div>
           </div>
         </Tabs>

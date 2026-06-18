@@ -133,7 +133,7 @@ function classify(agg, cfg, prev, dailyBudget) {
       return {
         lifecycle: 'bad', action: 'pause',
         reason: `Segunda chance falhou (${daysInSecondChance}d): ROI3d=${round2(roi3)}% · ROI=${round2(roi)}% · hoje ${todayRoi == null ? '?' : round2(todayRoi) + '%'} → pausar`,
-        roi, trend, delivery, avgDailySpend, roi_today: todayRoi, second_chance_started_at: null,
+        roi, trend, delivery, avgDailySpend, roi_today: todayRoi, second_chance_started_at: null, days_evaluated: days,
       };
     }
     if (todayProtect) {
@@ -147,7 +147,7 @@ function classify(agg, cfg, prev, dailyBudget) {
     return {
       lifecycle: 'bad', action: 'pause',
       reason: `ROI ${round2(roi)}% (${days}d) <= ${stopLossRoi}% · hoje ${todayRoi == null ? '?' : round2(todayRoi) + '%'} · trend ${trend} · delivery ${deliveryPct} → pausar`,
-      roi, trend, delivery, avgDailySpend, roi_today: todayRoi,
+      roi, trend, delivery, avgDailySpend, roi_today: todayRoi, days_evaluated: days,
     };
   }
 
@@ -415,7 +415,7 @@ async function runForSiteAccount(cfg, siteCfg, token) {
 
   let decisions = 0, executed = 0, skipped_inactive = 0, skipped_site_mismatch = 0,
     skipped_ambiguous = 0, skipped_restart = 0, skipped_funnel = 0, skipped_scale_unlock = 0,
-    failed_circuit_breaker = 0;
+    skipped_awaiting_approval = 0, failed_circuit_breaker = 0;
 
   for (const agg of byCamp.values()) {
     const meta = campMeta.get(agg.campaign_id);
@@ -427,6 +427,13 @@ async function runForSiteAccount(cfg, siteCfg, token) {
     const prevState = stateByCamp.get(agg.campaign_id);
     if (prevState?.scale_unlock_locked_until && new Date(prevState.scale_unlock_locked_until).getTime() > Date.now()) {
       skipped_scale_unlock++;
+      continue;
+    }
+
+    // Campaign is already queued and waiting for human approval — don't
+    // re-classify until the operator approves or rejects the pending pause.
+    if (prevState?.auto_pause_state === 'awaiting_approval') {
+      skipped_awaiting_approval++;
       continue;
     }
 
@@ -448,10 +455,17 @@ async function runForSiteAccount(cfg, siteCfg, token) {
     const decision = classify(agg, cfg, prevState, dailyBudget);
     decisions++;
 
-    let executedOk = false, errorMsg = null, circuitTripped = false;
+    let executedOk = false, errorMsg = null, circuitTripped = false, approvalQueued = false;
     if (decision.action !== 'none') {
-      if (dryRun) { executedOk = true; }
-      else {
+      if (dryRun) {
+        executedOk = true;
+      } else if (decision.action === 'pause') {
+        // Queue for human approval — do NOT call google-ads-mutate yet.
+        // The campaign stays running until the operator clicks "Pausar"
+        // in the PauseApprovalModal on the frontend.
+        approvalQueued = true;
+        executedOk = true;
+      } else {
         try { await applyMutation(token, agg.campaign_id, decision, cfg, breaker); executedOk = true; }
         catch (e) {
           if (e.name === 'CircuitBreakerTrippedError') { circuitTripped = true; failed_circuit_breaker++; }
@@ -462,7 +476,9 @@ async function runForSiteAccount(cfg, siteCfg, token) {
     }
 
     const decisionStatus = decision.action === 'none' ? 'no_action'
-      : dryRun ? 'dry_run' : executedOk ? 'executed'
+      : dryRun ? 'dry_run'
+      : approvalQueued ? 'queued_for_approval'
+      : executedOk ? 'executed'
       : circuitTripped ? 'failed_circuit_breaker' : 'failed';
     await logEvent(userId, siteId, accountId, agg.campaign_id, decision.action, decision.reason,
       decisionStatus,
@@ -481,15 +497,15 @@ async function runForSiteAccount(cfg, siteCfg, token) {
       lastCpaActionDate = new Date().toISOString();
     }
     let autoPauseFields = {};
-    if (executedOk && decision.action === 'pause') {
-      const reviewAt = new Date(Date.now() + AUTO_PAUSE_REVIEW_HOURS * 3_600_000).toISOString();
+    if (approvalQueued) {
+      // Write the pause recommendation; frontend PauseApprovalModal will show it.
+      // auto_paused_at is intentionally left null — the campaign isn't paused yet.
       autoPauseFields = {
-        auto_pause_state: 'pending_review',
-        auto_paused_at: new Date().toISOString(),
-        auto_pause_review_at: reviewAt,
+        auto_pause_state: 'awaiting_approval',
         auto_paused_reason: decision.reason,
         auto_pause_snapshot: JSON.stringify({
-          roi: decision.roi, trend: decision.trend, delivery: decision.delivery, roi_today: decision.roi_today,
+          roi: decision.roi, trend: decision.trend, delivery: decision.delivery,
+          roi_today: decision.roi_today, days_evaluated: decision.days_evaluated ?? null,
         }),
       };
     }
@@ -529,7 +545,7 @@ async function runForSiteAccount(cfg, siteCfg, token) {
     decisions, executed,
     skipped_inactive, skipped_site_mismatch, skipped_ambiguous,
     skipped_restart, skipped_funnel, skipped_scale_unlock,
-    failed_circuit_breaker,
+    skipped_awaiting_approval, failed_circuit_breaker,
   };
 }
 

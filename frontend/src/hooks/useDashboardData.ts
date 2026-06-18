@@ -389,11 +389,18 @@ export function useDashboardData(): DashboardData {
       });
     }
 
+    // Explicit .limit(50000) belt-and-suspenders: without it, supabase-js
+    // PostgREST falls back to db-max-rows (1000 on Lovable's deployment),
+    // which silently truncated daily_metrics for sites that hit > 1k rows
+    // in the 60-day fetch window. Julio's Diario Vagas had 1,399 rows ->
+    // engine.totals.revenue was reported ~30% under reality. We service
+    // this limit ourselves so the frontend's request is honoured fully.
     let metricsQuery = supabase
       .from("daily_metrics")
       .select("*")
       .gte("date", fetchRange.from)
-      .lte("date", fetchRange.to);
+      .lte("date", fetchRange.to)
+      .limit(50000);
     let campaignsQuery = supabase.from("campaigns").select("*").order("name");
 
     if (effectiveAccountIds) {

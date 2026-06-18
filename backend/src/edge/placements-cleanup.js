@@ -122,6 +122,18 @@ async function handler(req, res) {
     const revPct = await getRevSharePct(userId);
     const NET_FACTOR = 1 - revPct / 100;
 
+    // Brazilian GAM networks report revenue in BRL, not USD. The
+    // gam_placement_revenue.revenue_usd column stores whatever currency the
+    // GAM account uses. For BRL sites we must NOT multiply by fxUsdBrl —
+    // that would inflate placement revenue ~5×. daily_metrics.revenue is
+    // always true USD after the gam-sync-revenue fix, so it still uses fxUsdBrl.
+    const siteCurRes = await pool.query(
+      `SELECT COALESCE(NULLIF(upper(gam_currency), ''), 'USD') AS cur FROM public.sites WHERE id = $1`,
+      [siteId],
+    );
+    const siteGamCurrency = siteCurRes.rows[0]?.cur ?? 'USD';
+    const revenueMultiplier = siteGamCurrency === 'BRL' ? 1.0 : fxUsdBrl;
+
     const today = new Date();
     const yesterday = new Date(today.getTime() - 86400_000);
     const iso = (d) => d.toISOString().slice(0, 10);
@@ -307,7 +319,7 @@ async function handler(req, res) {
       const rootUsd = revByCampaign.get(v.campaign_id)?.get(rootDomain(v.placement)) || 0;
       const matched = directUsd > 0 || rootUsd > 0 || revenueUsd > 0;
       if (matched) withMatch++; else withoutMatch++;
-      const revenueBrl = revenueUsd * NET_FACTOR * fxUsdBrl;
+      const revenueBrl = revenueUsd * NET_FACTOR * revenueMultiplier;
       const profitBrl = revenueBrl - v.cost;
       const roi = v.cost > 0 ? (profitBrl / v.cost) * 100 : 0;
       if (roi > maxRoiPct) continue;
@@ -369,7 +381,7 @@ async function handler(req, res) {
         t = { campaign_id: cid, name: meta.name, google_account_id: meta.google_account_id, cost_brl: 0, revenue_brl: 0, profit_brl: 0, roi_pct: 0, bad_count: 0, eligible: eligible.has(cid) };
         totalsMap.set(cid, t);
       }
-      const live = revenueUsd * NET_FACTOR * fxUsdBrl;
+      const live = revenueUsd * NET_FACTOR * revenueMultiplier;
       if (live > t.revenue_brl) t.revenue_brl = live;
     }
     for (const id of campIds) {
