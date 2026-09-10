@@ -66,13 +66,20 @@ export function RetentionTab({ campaigns }: Props) {
     staleTime: 30_000,
   });
 
+  // Same FX source as the Index page: ONLY the Supabase `exchange_rates`
+  // row (awesomeapi/BCB feed). No external HTTP fallback — see note on
+  // pages/Index.tsx for why we never mix FX sources.
   const fxQuery = useQuery<number>({
     queryKey: ["fx-usd-brl"],
     queryFn: async () => {
-      const r = await fetch("https://open.er-api.com/v6/latest/USD");
-      const j = await r.json();
-      const rate = Number(j?.rates?.BRL);
-      return Number.isFinite(rate) && rate > 0 ? rate : 5;
+      const { data } = await supabase
+        .from("exchange_rates")
+        .select("rate")
+        .eq("from_currency", "USD")
+        .eq("to_currency", "BRL")
+        .maybeSingle();
+      const tableRate = Number(data?.rate);
+      return Number.isFinite(tableRate) && tableRate > 0 ? tableRate : 5;
     },
     staleTime: 60 * 60 * 1000,
   });

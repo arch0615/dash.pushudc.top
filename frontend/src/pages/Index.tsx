@@ -120,13 +120,23 @@ const IndexInner = () => {
     staleTime: 30_000,
   });
 
+  // FX source: ONLY the Supabase `exchange_rates` row maintained by the
+  // `fx-sync` edge function (awesomeapi -> BCB-equivalent quote). No
+  // external HTTP fallback — Julio reported that mixing FX sources caused
+  // small value drifts the client read as bugs. If the table is empty we
+  // fall back to a constant 5 so the page still renders rather than
+  // showing a different external rate.
   const fxQuery = useQuery<number>({
     queryKey: ["fx-usd-brl"],
     queryFn: async () => {
-      const r = await fetch("https://open.er-api.com/v6/latest/USD");
-      const j = await r.json();
-      const rate = Number(j?.rates?.BRL);
-      return Number.isFinite(rate) && rate > 0 ? rate : 5;
+      const { data } = await supabase
+        .from("exchange_rates")
+        .select("rate")
+        .eq("from_currency", "USD")
+        .eq("to_currency", "BRL")
+        .maybeSingle();
+      const tableRate = Number(data?.rate);
+      return Number.isFinite(tableRate) && tableRate > 0 ? tableRate : 5;
     },
     staleTime: 60 * 60 * 1000,
   });
@@ -763,17 +773,15 @@ const IndexInner = () => {
                 icon={DollarSign}
                 variant="primary"
                 hint={
-                  // Components labelled separately so they sum to the card
-                  // value displayed above. Replaces the previous
-                  // "Atribuído ao Google Ads: $X (Y%)" line, which mixed
-                  // Google-only revenue with a percentage that referenced a
-                  // different denominator — the math never reconciled and
-                  // Julio reported the discrepancy on both dashboards.
+                  // Match Lovable's hint format byte-for-byte so the
+                  // client comparing the two dashboards sees identical
+                  // strings. Lovable shows: Atribuído ao Google Ads: $X
+                  // (Y%) · push · outras — no "sem UTM" component.
                   realGamRevenueDisplay === 0 && attributedRevenueDisplay === 0
                     ? `${isBrlSite ? "BRL" : "USD"} nativo · Sem dados ainda do GAM (pode levar algumas horas)`
                     : realGamRevenueDisplay > 0
-                      ? `Google ${fmtRevenue(googleAttributedDisplay)} · push ${fmtRevenue(extraPushDisplay)} · outras ${fmtRevenue(extraOtherDisplay)} · sem UTM ${fmtRevenue(untaggedRevenueDisplay)} (${untaggedPct.toFixed(0)}%)`
-                      : `Google ${fmtRevenue(googleAttributedDisplay)} · push ${fmtRevenue(extraPushDisplay)} · outras ${fmtRevenue(extraOtherDisplay)}`
+                      ? `Atribuído ao Google Ads: ${fmtRevenue(attributedRevenueDisplay)} (${(realGamRevenueDisplay > 0 ? (attributedRevenueDisplay / realGamRevenueDisplay) * 100 : 0).toFixed(0)}%) · push ${fmtRevenue(extraPushDisplay)} · outras ${fmtRevenue(extraOtherDisplay)}`
+                      : `Google + Push + Outras · push ${fmtRevenue(extraPushDisplay)} · outras ${fmtRevenue(extraOtherDisplay)}`
                 }
               />
               <MetricCard

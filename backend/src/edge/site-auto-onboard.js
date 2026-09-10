@@ -101,8 +101,17 @@ async function runBackground(siteId, userId, incremental, auth) {
     }
 
     const finalStatus = log.errors.length === 0 ? 'completed' : 'failed';
+    // last_full_sync_at is the timestamp the SiteSyncBanner reads to
+    // render "Site sincronizado em ...". Without bumping it on every
+    // successful run, the user sees the same stale time after each
+    // click and (correctly) concludes the button doesn't do anything.
     await pool.query(
-      `UPDATE public.sites SET sync_status = $1, last_sync_log = $2 WHERE id = $3 AND user_id = $4`,
+      `UPDATE public.sites
+          SET sync_status = $1,
+              last_sync_log = $2,
+              last_full_sync_at = CASE WHEN $1 = 'completed' THEN NOW() ELSE last_full_sync_at END,
+              sync_error = CASE WHEN $1 = 'failed' THEN $2 ELSE NULL END
+        WHERE id = $3 AND user_id = $4`,
       [finalStatus, JSON.stringify(log), siteId, userId],
     );
   } catch (e) {
@@ -131,8 +140,17 @@ async function handler(req, res) {
     );
     if (own.rowCount === 0) return res.status(404).json({ error: 'site não encontrado' });
 
+    // Reset sync_started_at to NOW so the frontend's 4-min stale-recovery
+    // guard (useSiteOnboarding) doesn't immediately treat this fresh run
+    // as a hung old session. Without this update the spinner flips back
+    // to "completed" the moment the page polls, and the user sees no
+    // progress — Julio's complaint on 2026-06-19.
     await pool.query(
-      `UPDATE public.sites SET sync_status = 'processing' WHERE id = $1 AND user_id = $2`,
+      `UPDATE public.sites
+          SET sync_status = 'processing',
+              sync_started_at = NOW(),
+              sync_error = NULL
+        WHERE id = $1 AND user_id = $2`,
       [siteId, userId],
     );
 

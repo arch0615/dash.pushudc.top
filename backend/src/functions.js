@@ -45,6 +45,7 @@ const automationRevert = require('./edge/automation-revert');
 const siteAutoOnboard = require('./edge/site-auto-onboard');
 const campaignRestart = require('./edge/campaign-restart');
 const migrationExecute = require('./edge/migration-execute');
+const googleAdsSyncPlacements = require('./edge/google-ads-sync-placements');
 const { syncOnce: syncLovableMigration, syncHot: syncLovableHot, syncCold: syncLovableCold } = require('./sync-lovable');
 
 const router = express.Router();
@@ -89,6 +90,7 @@ router.post('/google-ads-sync-countries', requireAuth, syncCountries);
 router.post('/google-ads-mutate', requireAuth, adsMutate);
 router.post('/google-ads-apply-utm-bulk', requireAuth, applyUtmBulk);
 router.post('/google-ads-sync-creatives', requireAuth, syncCreatives);
+router.post('/google-ads-sync-placements', requireAuth, googleAdsSyncPlacements);
 router.post('/placements-evaluate', requireAuth, placementsEvaluate);
 router.post('/placements-cleanup', requireAuth, placementsCleanup);
 router.post('/placements-undo', requireAuth, placementsUndo);
